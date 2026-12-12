@@ -34,109 +34,138 @@ defmodule Plug.RewriteOn do
   """
   @behaviour Plug
 
-  import Plug.Conn, only: [get_req_header: 2]
-
   @impl true
   def init({_m, _f, _a} = header), do: header
-  def init(header), do: List.wrap(header)
+  def init(header), do: Enum.map(List.wrap(header), &normalize_rewrite/1)
+
+  defp normalize_rewrite(:x_forwarded_for), do: {:remote_ip, "x-forwarded-for"}
+  defp normalize_rewrite(:x_forwarded_proto), do: {:scheme, "x-forwarded-proto"}
+  defp normalize_rewrite(:x_forwarded_port), do: {:port, "x-forwarded-port"}
+  defp normalize_rewrite(:x_forwarded_host), do: {:host, "x-forwarded-host"}
+  defp normalize_rewrite(other), do: other
 
   @impl true
-  def call(conn, [:x_forwarded_for | rewrite_on]) do
-    call(conn, [{:remote_ip, "x-forwarded-for"} | rewrite_on])
+  def call(conn, []), do: conn
+
+  def call(conn, {mod, fun, args}) do
+    call(conn, Enum.map(List.wrap(apply(mod, fun, args)), &normalize_rewrite/1))
   end
 
-  def call(conn, [:x_forwarded_proto | rewrite_on]) do
-    call(conn, [{:scheme, "x-forwarded-proto"} | rewrite_on])
+  def call(%Plug.Conn{req_headers: req_headers} = conn, rewrites) when is_list(rewrites) do
+    %{scheme: scheme, port: port, host: host, remote_ip: remote_ip} = conn
+
+    case apply_rewrites(rewrites, req_headers, scheme, port, host, remote_ip, false) do
+      :unchanged ->
+        conn
+
+      {scheme, port, host, remote_ip} ->
+        %{conn | scheme: scheme, port: port, host: host, remote_ip: remote_ip}
+    end
   end
 
-  def call(conn, [:x_forwarded_port | rewrite_on]) do
-    call(conn, [{:port, "x-forwarded-port"} | rewrite_on])
+  defp apply_rewrites([atom | rest], headers, scheme, port, host, remote_ip, changed?)
+       when atom in [:x_forwarded_for, :x_forwarded_proto, :x_forwarded_port, :x_forwarded_host] do
+    apply_rewrites(
+      [normalize_rewrite(atom) | rest],
+      headers,
+      scheme,
+      port,
+      host,
+      remote_ip,
+      changed?
+    )
   end
 
-  def call(conn, [:x_forwarded_host | rewrite_on]) do
-    call(conn, [{:host, "x-forwarded-host"} | rewrite_on])
+  defp apply_rewrites([{:host, header} | rest], headers, scheme, port, host, remote_ip, changed?) do
+    case find_single_header(headers, header, nil) do
+      val when is_binary(val) ->
+        apply_rewrites(rest, headers, scheme, port, val, remote_ip, true)
+
+      nil ->
+        apply_rewrites(rest, headers, scheme, port, host, remote_ip, changed?)
+    end
   end
 
-  def call(conn, [{:remote_ip, header} | rewrite_on]) do
-    conn
-    |> put_remote_ip(get_req_header(conn, header))
-    |> call(rewrite_on)
+  defp apply_rewrites([{:port, header} | rest], headers, scheme, port, host, remote_ip, changed?) do
+    case find_single_header(headers, header, nil) do
+      val when is_binary(val) and byte_size(val) <= 5 ->
+        case Integer.parse(val) do
+          {parsed, ""} ->
+            apply_rewrites(rest, headers, scheme, parsed, host, remote_ip, true)
+
+          _ ->
+            apply_rewrites(rest, headers, scheme, port, host, remote_ip, changed?)
+        end
+
+      _ ->
+        apply_rewrites(rest, headers, scheme, port, host, remote_ip, changed?)
+    end
   end
 
-  def call(conn, [{:scheme, header} | rewrite_on]) do
-    conn
-    |> put_scheme(get_req_header(conn, header))
-    |> call(rewrite_on)
+  defp apply_rewrites(
+         [{:scheme, header} | rest],
+         headers,
+         scheme,
+         port,
+         host,
+         remote_ip,
+         changed?
+       ) do
+    case find_single_header(headers, header, nil) do
+      val when val in ["https", "wss"] ->
+        port = if scheme == :http and port == 80, do: 443, else: port
+        apply_rewrites(rest, headers, :https, port, host, remote_ip, true)
+
+      "http" ->
+        port = if scheme == :https and port == 443, do: 80, else: port
+        apply_rewrites(rest, headers, :http, port, host, remote_ip, true)
+
+      _ ->
+        apply_rewrites(rest, headers, scheme, port, host, remote_ip, changed?)
+    end
   end
 
-  def call(conn, [{:port, header} | rewrite_on]) do
-    conn
-    |> put_port(get_req_header(conn, header))
-    |> call(rewrite_on)
+  defp apply_rewrites(
+         [{:remote_ip, header} | rest],
+         headers,
+         scheme,
+         port,
+         host,
+         remote_ip,
+         changed?
+       ) do
+    case find_single_header(headers, header, nil) do
+      val when is_binary(val) ->
+        client = before_comma(val, val, 0)
+
+        case :inet.parse_address(:binary.bin_to_list(client)) do
+          {:ok, parsed} ->
+            apply_rewrites(rest, headers, scheme, port, host, parsed, true)
+
+          _ ->
+            apply_rewrites(rest, headers, scheme, port, host, remote_ip, changed?)
+        end
+
+      nil ->
+        apply_rewrites(rest, headers, scheme, port, host, remote_ip, changed?)
+    end
   end
 
-  def call(conn, [{:host, header} | rewrite_on]) do
-    conn
-    |> put_host(get_req_header(conn, header))
-    |> call(rewrite_on)
-  end
-
-  def call(_conn, [other | _rewrite_on]) do
+  defp apply_rewrites([other | _], _headers, _scheme, _port, _host, _remote_ip, _changed?) do
     raise "unknown rewrite: #{inspect(other)}"
   end
 
-  def call(conn, []) do
-    conn
-  end
+  defp apply_rewrites([], _headers, _scheme, _port, _host, _remote_ip, false), do: :unchanged
 
-  def call(conn, {mod, fun, args}) do
-    call(conn, apply(mod, fun, args))
-  end
+  defp apply_rewrites([], _headers, scheme, port, host, remote_ip, true),
+    do: {scheme, port, host, remote_ip}
 
-  defp put_scheme(%{scheme: :http, port: 80} = conn, ["https"]),
-    do: %{conn | scheme: :https, port: 443}
+  defp find_single_header([{key, val} | rest], key, nil), do: find_single_header(rest, key, val)
+  defp find_single_header([{key, _} | _rest], key, _prev), do: nil
+  defp find_single_header([_ | rest], key, found), do: find_single_header(rest, key, found)
+  defp find_single_header([], _key, found), do: found
 
-  defp put_scheme(%{scheme: :http, port: 80} = conn, ["wss"]),
-    do: %{conn | scheme: :https, port: 443}
-
-  defp put_scheme(conn, ["https"]),
-    do: %{conn | scheme: :https}
-
-  defp put_scheme(conn, ["wss"]),
-    do: %{conn | scheme: :https}
-
-  defp put_scheme(%{scheme: :https, port: 443} = conn, ["http"]),
-    do: %{conn | scheme: :http, port: 80}
-
-  defp put_scheme(conn, ["http"]),
-    do: %{conn | scheme: :http}
-
-  defp put_scheme(conn, _scheme),
-    do: conn
-
-  defp put_host(conn, [proper_host]),
-    do: %{conn | host: proper_host}
-
-  defp put_host(conn, _),
-    do: conn
-
-  defp put_port(conn, headers) do
-    with [header] <- headers,
-         true <- byte_size(header) <= 5,
-         {port, ""} <- Integer.parse(header) do
-      %{conn | port: port}
-    else
-      _ -> conn
-    end
-  end
-
-  defp put_remote_ip(conn, headers) do
-    with [header] <- headers,
-         [client | _] <- :binary.split(header, ","),
-         {:ok, remote_ip} <- :inet.parse_address(String.to_charlist(client)) do
-      %{conn | remote_ip: remote_ip}
-    else
-      _ -> conn
-    end
-  end
+  defp before_comma(<<?,, _::bits>>, orig, len), do: binary_part(orig, 0, len)
+  defp before_comma(<<_, rest::bits>>, orig, len), do: before_comma(rest, orig, len + 1)
+  defp before_comma(<<>>, orig, _len), do: orig
 end

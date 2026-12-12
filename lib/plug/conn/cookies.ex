@@ -3,7 +3,7 @@ defmodule Plug.Conn.Cookies do
   Conveniences for encoding and decoding cookies.
   """
 
-  @invalid_cookie_field [";"]
+  import Bitwise, only: [band: 2, bnot: 1, bor: 2, bxor: 2]
 
   @doc false
   def sign_or_encrypt(%Plug.Conn{} = conn, key, value, opts) do
@@ -45,50 +45,81 @@ defmodule Plug.Conn.Cookies do
       %{"key1" => "value1", "key2" => "value2"}
 
   """
+  def decode(""), do: %{}
+
   def decode(cookie) when is_binary(cookie) do
-    Map.new(decode_kv(cookie, cookie, 0, []))
+    case decode_kv(cookie, cookie, 0, []) do
+      [] -> %{}
+      [{key, value}] -> %{key => value}
+      list -> Map.new(list)
+    end
   end
 
-  defp decode_kv(<<h, t::binary>>, cookie, pos, acc) when h in [?\s, ?\t, ?;],
+  defp decode_kv(<<h, t::bits>>, cookie, pos, acc) when h in [?\s, ?\t, ?;],
     do: decode_kv(t, cookie, pos + 1, acc)
 
-  defp decode_kv(<<h, t::binary>>, cookie, pos, acc) when h in [?\r, ?\n, ?\v, ?\f, ?=],
+  defp decode_kv(<<h, t::bits>>, cookie, pos, acc) when h in [?\r, ?\n, ?\v, ?\f, ?=],
     do: skip_until_cc(t, cookie, pos + 1, acc)
 
-  defp decode_kv(<<_, t::binary>>, cookie, pos, acc), do: decode_key(t, cookie, pos, 1, acc)
+  defp decode_kv(<<_, t::bits>>, cookie, pos, acc), do: decode_key(t, cookie, pos, 1, acc)
   defp decode_kv(<<>>, _cookie, _pos, acc), do: acc
 
-  defp decode_key(<<h, t::binary>>, cookie, pos, len, acc)
-       when h in [?\s, ?\t, ?\r, ?\n, ?\v, ?\f],
-       do: skip_until_cc(t, cookie, pos + len + 1, acc)
+  # 56-bit SWAR: all 7 bytes are in 33..127 and none is ?; (0x3B) or ?= (0x3D).
+  defp decode_key(<<w::56, t::bits>>, cookie, pos, len, acc)
+       when band(
+              bor(
+                bor(w, w - 0x21212121212121),
+                bor(
+                  bxor(w, 0x3B3B3B3B3B3B3B) - 0x01010101010101,
+                  bxor(w, 0x3D3D3D3D3D3D3D) - 0x01010101010101
+                )
+              ),
+              0x80808080808080
+            ) == 0,
+       do: decode_key(t, cookie, pos, len + 7, acc)
 
-  defp decode_key(<<?;, t::binary>>, cookie, pos, len, acc),
-    do: decode_kv(t, cookie, pos + len + 1, acc)
-
-  defp decode_key(<<?=, t::binary>>, cookie, pos, len, acc) do
+  defp decode_key(<<?=, t::bits>>, cookie, pos, len, acc) do
     key = binary_part(cookie, pos, len)
     decode_value(t, cookie, pos + len + 1, 0, 0, key, acc)
   end
 
-  defp decode_key(<<_, t::binary>>, cookie, pos, len, acc),
+  defp decode_key(<<?;, t::bits>>, cookie, pos, len, acc),
+    do: decode_kv(t, cookie, pos + len + 1, acc)
+
+  defp decode_key(<<h, t::bits>>, cookie, pos, len, acc)
+       when h in [?\s, ?\t, ?\r, ?\n, ?\v, ?\f],
+       do: skip_until_cc(t, cookie, pos + len + 1, acc)
+
+  defp decode_key(<<_, t::bits>>, cookie, pos, len, acc),
     do: decode_key(t, cookie, pos, len + 1, acc)
 
   defp decode_key(<<>>, _cookie, _pos, _len, acc), do: acc
 
-  defp decode_value(<<?;, t::binary>>, cookie, pos, len, spaces, key, acc) do
+  # 56-bit SWAR: all 7 bytes are in 33..127 and none is ?; (0x3B).
+  defp decode_value(<<w::56, t::bits>>, cookie, pos, len, _spaces, key, acc)
+       when band(
+              bor(
+                bor(w, w - 0x21212121212121),
+                bxor(w, 0x3B3B3B3B3B3B3B) - 0x01010101010101
+              ),
+              0x80808080808080
+            ) == 0,
+       do: decode_value(t, cookie, pos, len + 7, 0, key, acc)
+
+  defp decode_value(<<?;, t::bits>>, cookie, pos, len, spaces, key, acc) do
     value = binary_part(cookie, pos, len - spaces)
     decode_kv(t, cookie, pos + len + 1, [{key, value} | acc])
   end
 
-  defp decode_value(<<?\s, t::binary>>, cookie, pos, len, spaces, key, acc) do
+  defp decode_value(<<?\s, t::bits>>, cookie, pos, len, spaces, key, acc) do
     decode_value(t, cookie, pos, len + 1, spaces + 1, key, acc)
   end
 
-  defp decode_value(<<h, t::binary>>, cookie, pos, len, _spaces, _key, acc)
+  defp decode_value(<<h, t::bits>>, cookie, pos, len, _spaces, _key, acc)
        when h in [?\t, ?\r, ?\n, ?\v, ?\f],
        do: skip_until_cc(t, cookie, pos + len + 1, acc)
 
-  defp decode_value(<<_, t::binary>>, cookie, pos, len, _spaces, key, acc) do
+  defp decode_value(<<_, t::bits>>, cookie, pos, len, _spaces, key, acc) do
     decode_value(t, cookie, pos, len + 1, 0, key, acc)
   end
 
@@ -97,9 +128,9 @@ defmodule Plug.Conn.Cookies do
     [{key, value} | acc]
   end
 
-  defp skip_until_cc(<<?;, t::binary>>, cookie, pos, acc), do: decode_kv(t, cookie, pos + 1, acc)
+  defp skip_until_cc(<<?;, t::bits>>, cookie, pos, acc), do: decode_kv(t, cookie, pos + 1, acc)
 
-  defp skip_until_cc(<<_, t::binary>>, cookie, pos, acc),
+  defp skip_until_cc(<<_, t::bits>>, cookie, pos, acc),
     do: skip_until_cc(t, cookie, pos + 1, acc)
 
   defp skip_until_cc(<<>>, _cookie, _pos, acc), do: acc
@@ -120,44 +151,84 @@ defmodule Plug.Conn.Cookies do
       iex> encode("key1", %{value: "value1", secure: true, path: "/example", http_only: false})
       "key1=value1; path=/example; secure"
   """
-  def encode(key, opts \\ %{}) when is_map(opts) do
-    invalid_cookie_field = :binary.compile_pattern(@invalid_cookie_field)
+  def encode(key, opts \\ %{})
 
-    value = Map.get(opts, :value)
-    path = Map.get(opts, :path, "/")
+  def encode(key, %{value: value} = opts) when map_size(opts) == 1 do
+    key = validate_cookie_field!("key", to_bin(key))
+    value = validate_cookie_field!("value", to_bin(value))
+    <<key::binary, ?=, value::binary, "; path=/; HttpOnly">>
+  end
 
-    key = to_string(key)
-    value = to_string(value)
-    path = to_string(path)
+  def encode(key, %{value: value, secure: true} = opts) when map_size(opts) == 2 do
+    key = validate_cookie_field!("key", to_bin(key))
+    value = validate_cookie_field!("value", to_bin(value))
+    <<key::binary, ?=, value::binary, "; path=/; secure; HttpOnly">>
+  end
 
-    validate_cookie_field!("key", key, invalid_cookie_field)
-    validate_cookie_field!("value", value, invalid_cookie_field)
-    validate_cookie_field!("path", path, invalid_cookie_field)
+  def encode(key, opts) when is_map(opts) do
+    key = validate_cookie_field!("key", to_bin(key))
+    value = validate_cookie_field!("value", to_bin(Map.get(opts, :value)))
+
+    path =
+      case opts do
+        %{path: path} -> validate_cookie_field!("path", to_bin(path))
+        %{} -> "/"
+      end
 
     acc = [key, ?=, value, "; path=", path]
 
     acc =
-      if domain = opts[:domain],
-        do: [
-          acc,
-          "; domain=",
-          validate_cookie_field!("domain", to_string(domain), invalid_cookie_field)
-        ],
-        else: acc
+      case opts do
+        %{domain: domain} when domain not in [nil, false] ->
+          [acc, "; domain=", validate_cookie_field!("domain", to_bin(domain))]
 
-    acc = if max_age = opts[:max_age], do: [acc | encode_max_age(max_age, opts)], else: acc
-    acc = if Map.get(opts, :secure, false), do: [acc | "; secure"], else: acc
-    acc = if Map.get(opts, :http_only, true), do: [acc | "; HttpOnly"], else: acc
+        %{} ->
+          acc
+      end
 
     acc =
-      if same_site = Map.get(opts, :same_site),
-        do: [acc | encode_same_site(same_site, invalid_cookie_field)],
-        else: acc
+      case opts do
+        %{max_age: max_age} when max_age not in [nil, false] ->
+          [acc | encode_max_age(max_age, opts)]
 
-    acc = if extra = opts[:extra], do: [acc, "; ", extra], else: acc
+        %{} ->
+          acc
+      end
+
+    acc =
+      case opts do
+        %{secure: secure} when secure not in [nil, false] -> [acc | "; secure"]
+        %{} -> acc
+      end
+
+    acc =
+      case opts do
+        %{http_only: http_only} when http_only in [nil, false] -> acc
+        %{} -> [acc | "; HttpOnly"]
+      end
+
+    acc =
+      case opts do
+        %{same_site: same_site} when same_site not in [nil, false] ->
+          [acc | encode_same_site(same_site)]
+
+        %{} ->
+          acc
+      end
+
+    acc =
+      case opts do
+        %{extra: extra} when extra not in [nil, false] -> [acc, "; ", extra]
+        %{} -> acc
+      end
 
     IO.iodata_to_binary(acc)
   end
+
+  @compile {:inline, to_bin: 1}
+  defp to_bin(bin) when is_binary(bin), do: bin
+  defp to_bin(nil), do: ""
+  defp to_bin(other), do: to_string(other)
 
   defp encode_max_age(max_age, opts) do
     time = Map.get(opts, :universal_time) || :calendar.universal_time()
@@ -165,42 +236,88 @@ defmodule Plug.Conn.Cookies do
     ["; expires=", rfc2822(time), "; max-age=", Integer.to_string(max_age)]
   end
 
-  defp encode_same_site(value, invalid_cookie_field) when is_binary(value),
-    do: ["; SameSite=", validate_cookie_field!("same_site", value, invalid_cookie_field)]
+  defp encode_same_site(value) when is_binary(value),
+    do: ["; SameSite=", validate_cookie_field!("same_site", value)]
 
-  defp validate_cookie_field!(field, value, invalid_cookie_field) do
-    case :binary.match(value, invalid_cookie_field) do
-      :nomatch ->
-        value
-
-      _ ->
-        raise ArgumentError,
-              "cookie #{field} contains semicolon (;): " <> inspect(value)
+  defp validate_cookie_field!(field, value) do
+    if no_semicolon?(value) do
+      value
+    else
+      raise ArgumentError,
+            "cookie #{field} contains semicolon (;): " <> inspect(value)
     end
   end
 
-  defp pad(n) when n < 10, do: <<?0, ?0 + n>>
-  defp pad(n), do: <<?0 + div(n, 10), ?0 + rem(n, 10)>>
+  # 56-bit SWAR (Mycroft zero-byte check): true if none of the 7 bytes is ?; (0x3B).
+  defp no_semicolon?(<<w::56, t::bits>>)
+       when band(
+              band(
+                bxor(w, 0x3B3B3B3B3B3B3B) - 0x01010101010101,
+                bnot(bxor(w, 0x3B3B3B3B3B3B3B))
+              ),
+              0x80808080808080
+            ) == 0,
+       do: no_semicolon?(t)
+
+  defp no_semicolon?(<<?;, _::bits>>), do: false
+  defp no_semicolon?(<<_, t::bits>>), do: no_semicolon?(t)
+  defp no_semicolon?(<<>>), do: true
+
+  defp rfc2822({{year, month, day} = date, {hour, minute, second}})
+       when year in 1000..9999 do
+    # Sat, 17 Apr 2010 14:00:00 GMT
+    weekday = weekday_name(:calendar.day_of_the_week(date))
+    month_str = month_name(month)
+
+    <<
+      weekday::binary-size(3),
+      ", ",
+      ?0 + div(day, 10),
+      ?0 + rem(day, 10),
+      ?\s,
+      month_str::binary-size(3),
+      ?\s,
+      ?0 + div(year, 1000),
+      ?0 + rem(div(year, 100), 10),
+      ?0 + rem(div(year, 10), 10),
+      ?0 + rem(year, 10),
+      ?\s,
+      ?0 + div(hour, 10),
+      ?0 + rem(hour, 10),
+      ?:,
+      ?0 + div(minute, 10),
+      ?0 + rem(minute, 10),
+      ?:,
+      ?0 + div(second, 10),
+      ?0 + rem(second, 10),
+      " GMT"
+    >>
+  end
 
   defp rfc2822({{year, month, day} = date, {hour, minute, second}}) do
-    # Sat, 17 Apr 2010 14:00:00 GMT
-    [
-      weekday_name(:calendar.day_of_the_week(date)),
-      ?,,
+    weekday = weekday_name(:calendar.day_of_the_week(date))
+    month_str = month_name(month)
+
+    <<
+      weekday::binary-size(3),
+      ", ",
+      ?0 + div(day, 10),
+      ?0 + rem(day, 10),
       ?\s,
-      pad(day),
+      month_str::binary-size(3),
       ?\s,
-      month_name(month),
+      Integer.to_string(year)::binary,
       ?\s,
-      Integer.to_string(year),
-      ?\s,
-      pad(hour),
+      ?0 + div(hour, 10),
+      ?0 + rem(hour, 10),
       ?:,
-      pad(minute),
+      ?0 + div(minute, 10),
+      ?0 + rem(minute, 10),
       ?:,
-      pad(second),
+      ?0 + div(second, 10),
+      ?0 + rem(second, 10),
       " GMT"
-    ]
+    >>
   end
 
   defp weekday_name(1), do: "Mon"

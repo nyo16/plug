@@ -865,6 +865,30 @@ defmodule Plug.ParsersTest do
       assert conn.body_params["field"] == "hello"
     end
 
+    test "handles simple, empty, escaped, and malformed content-disposition names" do
+      assert parse_multipart(multipart_part(~s[name="field"]), []).body_params == %{
+               "field" => "hello"
+             }
+
+      assert parse_multipart(multipart_part(~s[name=""]), []).body_params == %{"" => "hello"}
+
+      assert parse_multipart(multipart_part(~s[name="a;b"]), []).body_params == %{
+               "a;b" => "hello"
+             }
+
+      assert parse_multipart(multipart_part(~S[name="a\"b"]), []).body_params == %{
+               ~s[a"b] => "hello"
+             }
+
+      assert parse_multipart(multipart_part(~s[name="a" ]), []).body_params == %{"a" => "hello"}
+      assert parse_multipart(multipart_part(~s[name="a]), []).body_params == %{}
+
+      folded =
+        "--deadbeef\r\nContent-Disposition: form-data;\r\n name=\"folded\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--deadbeef--\r\n"
+
+      assert parse_multipart(folded, []).body_params == %{"folded" => "hello"}
+    end
+
     test "rejects line breaks in header values" do
       for body <- [
             multipart_part(~s[name="role\nadmin"]),

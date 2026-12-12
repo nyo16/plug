@@ -354,11 +354,34 @@ defmodule Plug.Parsers.MULTIPART do
   ## Helpers
 
   defp multipart_type(headers) do
-    with {_, disposition} <- List.keyfind(headers, "content-disposition", 0),
-         [_, params] <- :binary.split(disposition, ";"),
-         %{"name" => name} = params <- Plug.Conn.Utils.params(params) do
-      handle_disposition(params, name, headers)
-    else
+    case List.keyfind(headers, "content-disposition", 0) do
+      {_, "form-data; name=\"" <> rest} ->
+        case fast_simple_name(rest, rest, 0) do
+          {:ok, name} -> {:binary, name}
+          :fallback -> parse_disposition_params("name=\"" <> rest, headers)
+        end
+
+      {_, disposition} ->
+        case :binary.split(disposition, ";") do
+          [_, params] -> parse_disposition_params(params, headers)
+          _ -> {:binary, nil}
+        end
+
+      nil ->
+        {:binary, nil}
+    end
+  end
+
+  # Fast path for the common `form-data; name="field"` with no escapes and no trailing params.
+  defp fast_simple_name(<<?\\, _::binary>>, _orig, _len), do: :fallback
+  defp fast_simple_name(<<?">>, orig, len), do: {:ok, binary_part(orig, 0, len)}
+  defp fast_simple_name(<<?", _::binary>>, _orig, _len), do: :fallback
+  defp fast_simple_name(<<_, rest::binary>>, orig, len), do: fast_simple_name(rest, orig, len + 1)
+  defp fast_simple_name(<<>>, _orig, _len), do: :fallback
+
+  defp parse_disposition_params(params, headers) do
+    case Plug.Conn.Utils.params(params) do
+      %{"name" => name} = parsed -> handle_disposition(parsed, name, headers)
       _ -> {:binary, nil}
     end
   end
@@ -417,7 +440,8 @@ defmodule Plug.Parsers.MULTIPART do
   end
 
   defp read_part_headers(conn, {_file_limit, limit}, opts) do
-    headers_length = min(limit, Keyword.fetch!(opts, :length))
-    Plug.Conn.read_part_headers(conn, Keyword.put(opts, :length, headers_length))
+    read_length = Keyword.fetch!(opts, :length)
+    opts = if limit < read_length, do: Keyword.put(opts, :length, limit), else: opts
+    Plug.Conn.read_part_headers(conn, opts)
   end
 end

@@ -1092,6 +1092,23 @@ defmodule Plug.ConnTest do
     assert {:error, :too_large, _conn} = read_part_headers(conn, length: 1_000)
   end
 
+  test "read_part_headers/2 and read_part_body/2 support 2-tuple buffered multipart state" do
+    buffer =
+      "--deadbeef\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\nabc\r\n--deadbeef--\r\n"
+
+    conn =
+      conn(:post, "/", "")
+      |> put_req_header("content-type", "multipart/form-data; boundary=deadbeef")
+
+    conn = %{conn | private: Map.put(conn.private, :plug_multipart, {"deadbeef", buffer})}
+
+    assert {:ok, [{"content-disposition", "form-data; name=\"x\""}], conn} =
+             read_part_headers(conn)
+
+    assert {:ok, "abc", conn} = read_part_body(conn, [])
+    assert {:done, _conn} = read_part_headers(conn)
+  end
+
   test "read_part_headers/2 returns too_large for multipart preambles over the limit" do
     body =
       [

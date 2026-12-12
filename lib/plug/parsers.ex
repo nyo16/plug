@@ -308,8 +308,14 @@ defmodule Plug.Parsers do
     {pass, opts} = Keyword.pop(opts, :pass, [])
     {query_string_length, opts} = Keyword.pop(opts, :query_string_length, 1_000_000)
 
+    extra_query_opts = Keyword.take(opts, [:validate_utf8, :max_params])
+
     query_opts =
-      [length: query_string_length] ++ Keyword.take(opts, [:validate_utf8, :max_params])
+      if query_string_length == 1_000_000 do
+        extra_query_opts
+      else
+        [{:length, query_string_length} | extra_query_opts]
+      end
 
     # Validates the :max_params option used for the query string
     _ = Plug.Conn.Query.decode_init(Keyword.take(opts, [:max_params]))
@@ -360,10 +366,23 @@ defmodule Plug.Parsers do
         end
 
       _ ->
-        {conn, params} = merge_params(conn, %{}, query_opts)
-
+        params = merge_fetched_params(conn, %{})
         %{conn | params: params, body_params: %{}}
     end
+  end
+
+  def call(
+        %{
+          body_params: %Plug.Conn.Unfetched{},
+          params: %Plug.Conn.Unfetched{},
+          path_params: path_params
+        } =
+          conn,
+        {_, _, query_opts}
+      )
+      when map_size(path_params) == 0 do
+    conn = Plug.Conn.fetch_query_params(conn, query_opts)
+    %{conn | body_params: %{}}
   end
 
   def call(%{body_params: body_params} = conn, {_, _, query_opts}) do
@@ -375,7 +394,7 @@ defmodule Plug.Parsers do
   defp reduce(conn, [{parser, options} | rest], type, subtype, params, pass, query_opts) do
     case parser.parse(conn, type, subtype, params, options) do
       {:ok, body, conn} ->
-        {conn, params} = merge_params(conn, body, query_opts)
+        params = merge_fetched_params(conn, body)
         %{conn | params: params, body_params: body}
 
       {:next, conn} ->
@@ -386,9 +405,9 @@ defmodule Plug.Parsers do
     end
   end
 
-  defp reduce(conn, [], type, subtype, _params, pass, query_opts) do
+  defp reduce(conn, [], type, subtype, _params, pass, _query_opts) do
     if accepted_mime?(type, subtype, pass) do
-      {conn, params} = merge_params(conn, %{}, query_opts)
+      params = merge_fetched_params(conn, %{})
       %{conn | params: params}
     else
       raise UnsupportedMediaTypeError, media_type: "#{type}/#{subtype}"
@@ -398,6 +417,9 @@ defmodule Plug.Parsers do
   defp accepted_mime?(_type, _subtype, ["*/*"]),
     do: true
 
+  defp accepted_mime?(_type, _subtype, []),
+    do: false
+
   defp accepted_mime?(type, subtype, pass),
     do: "#{type}/#{subtype}" in pass || "#{type}/*" in pass
 
@@ -406,11 +428,25 @@ defmodule Plug.Parsers do
     params = make_empty_if_unfetched(params)
     conn = Plug.Conn.fetch_query_params(conn, query_opts)
 
-    {conn,
-     conn.query_params
-     |> Map.merge(params)
-     |> Map.merge(body_params)
-     |> Map.merge(path_params)}
+    merged =
+      conn.query_params
+      |> Map.merge(params)
+      |> Map.merge(body_params)
+      |> Map.merge(path_params)
+
+    {conn, merged}
+  end
+
+  defp merge_fetched_params(
+         %{query_params: query_params, params: params, path_params: path_params},
+         body_params
+       ) do
+    params = make_empty_if_unfetched(params)
+
+    query_params
+    |> Map.merge(params)
+    |> Map.merge(body_params)
+    |> Map.merge(path_params)
   end
 
   defp make_empty_if_unfetched(%Plug.Conn.Unfetched{}), do: %{}

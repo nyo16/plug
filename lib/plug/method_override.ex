@@ -51,6 +51,14 @@ defmodule Plug.MethodOverride do
 
   def call(%Plug.Conn{} = conn, []), do: conn
 
+  defp override_method(conn, %{"_method" => method}) when method in @allowed_methods do
+    %{conn | method: method}
+  end
+
+  defp override_method(conn, %{"_method" => "delete"}), do: %{conn | method: "DELETE"}
+  defp override_method(conn, %{"_method" => "put"}), do: %{conn | method: "PUT"}
+  defp override_method(conn, %{"_method" => "patch"}), do: %{conn | method: "PATCH"}
+
   defp override_method(conn, %{"_method" => method}) when is_binary(method) do
     method = String.upcase(method, :ascii)
 

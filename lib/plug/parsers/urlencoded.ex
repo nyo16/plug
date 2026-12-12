@@ -36,10 +36,44 @@ defmodule Plug.Parsers.URLENCODED do
     opts = Keyword.put_new(opts, :length, 1_000_000)
     # Validates the :max_params option
     _ = Plug.Conn.Query.decode_init(Keyword.take(opts, [:max_params]))
-    Keyword.pop(opts, :body_reader, {Plug.Conn, :read_body, []})
+
+    query_opts =
+      [invalid_exception: Plug.Parsers.BadEncodingError] ++
+        Keyword.take(opts, [:validate_utf8, :max_params])
+
+    {body_reader, opts} = Keyword.pop(opts, :body_reader, {Plug.Conn, :read_body, []})
+    {body_reader, opts, query_opts}
   end
 
   @impl true
+  def parse(
+        conn,
+        "application",
+        "x-www-form-urlencoded",
+        _headers,
+        {body_reader, opts, query_opts}
+      ) do
+    result =
+      case body_reader do
+        {Plug.Conn, :read_body, []} -> Plug.Conn.read_body(conn, opts)
+        {mod, fun, args} -> apply(mod, fun, [conn, opts | args])
+      end
+
+    case result do
+      {:ok, body, conn} ->
+        {:ok, Plug.Conn.Query.decode(body, %{}, query_opts), conn}
+
+      {:more, _data, conn} ->
+        {:error, :too_large, conn}
+
+      {:error, :timeout} ->
+        raise Plug.TimeoutError
+
+      {:error, _} ->
+        raise Plug.BadRequestError
+    end
+  end
+
   def parse(conn, "application", "x-www-form-urlencoded", _headers, {{mod, fun, args}, opts}) do
     case apply(mod, fun, [conn, opts | args]) do
       {:ok, body, conn} ->

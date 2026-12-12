@@ -77,7 +77,13 @@ defmodule Plug.Parsers.JSON do
     max_parse_heap_size =
       validate_max_parse_heap_size!(Keyword.get(opts, :max_parse_heap_size, @max_parse_heap_size))
 
-    {body_reader, decoder, Keyword.put(opts, :max_parse_heap_size, max_parse_heap_size)}
+    nest_all = Keyword.get(opts, :nest_all_json, false)
+
+    heap_byte_limit =
+      if max_parse_heap_size == :infinity, do: :infinity, else: div(max_parse_heap_size, 16)
+
+    {body_reader, decoder, nest_all, max_parse_heap_size, heap_byte_limit,
+     Keyword.put(opts, :max_parse_heap_size, max_parse_heap_size)}
   end
 
   defp validate_max_parse_heap_size!(:infinity), do: :infinity
@@ -123,9 +129,42 @@ defmodule Plug.Parsers.JSON do
   end
 
   @impl true
+  def parse(
+        conn,
+        "application",
+        "json",
+        _headers,
+        {body_reader_or_nil, decoder, nest_all, max_parse_heap_size, heap_byte_limit, opts}
+      ) do
+    read_body(body_reader_or_nil, conn, opts)
+    |> decode(decoder, nest_all, max_parse_heap_size, heap_byte_limit)
+  end
+
+  def parse(
+        conn,
+        "application",
+        subtype,
+        _headers,
+        {body_reader_or_nil, decoder, nest_all, max_parse_heap_size, heap_byte_limit, opts}
+      ) do
+    if String.ends_with?(subtype, "+json") do
+      read_body(body_reader_or_nil, conn, opts)
+      |> decode(decoder, nest_all, max_parse_heap_size, heap_byte_limit)
+    else
+      {:next, conn}
+    end
+  end
+
   def parse(conn, "application", subtype, _headers, {body_reader_or_nil, decoder, opts}) do
     if subtype == "json" or String.ends_with?(subtype, "+json") do
-      read_body(body_reader_or_nil, conn, opts) |> decode(decoder, opts)
+      nest_all = Keyword.get(opts, :nest_all_json, false)
+      max_parse_heap_size = Keyword.fetch!(opts, :max_parse_heap_size)
+
+      heap_byte_limit =
+        if max_parse_heap_size == :infinity, do: :infinity, else: div(max_parse_heap_size, 16)
+
+      read_body(body_reader_or_nil, conn, opts)
+      |> decode(decoder, nest_all, max_parse_heap_size, heap_byte_limit)
     else
       {:next, conn}
     end
@@ -138,15 +177,12 @@ defmodule Plug.Parsers.JSON do
   defp read_body(nil, conn, opts), do: Plug.Conn.read_body(conn, opts)
   defp read_body({mod, fun, args}, conn, opts), do: apply(mod, fun, [conn, opts | args])
 
-  defp decode({:ok, "", conn}, _decoder, _opts) do
+  defp decode({:ok, "", conn}, _decoder, _nest_all, _max_parse_heap_size, _heap_byte_limit) do
     {:ok, %{}, conn}
   end
 
-  defp decode({:ok, body, conn}, decoder, opts) do
-    nest_all = Keyword.get(opts, :nest_all_json, false)
-    max_parse_heap_size = Keyword.fetch!(opts, :max_parse_heap_size)
-
-    case decode_body(body, decoder, max_parse_heap_size) do
+  defp decode({:ok, body, conn}, decoder, nest_all, max_parse_heap_size, heap_byte_limit) do
+    case decode_body(body, decoder, max_parse_heap_size, heap_byte_limit) do
       {:ok, terms} when is_map(terms) and not nest_all ->
         {:ok, terms, conn}
 
@@ -162,20 +198,20 @@ defmodule Plug.Parsers.JSON do
     end
   end
 
-  defp decode({:more, _, conn}, _decoder, _opts) do
+  defp decode({:more, _, conn}, _decoder, _nest_all, _max_parse_heap_size, _heap_byte_limit) do
     {:error, :too_large, conn}
   end
 
-  defp decode({:error, :timeout}, _decoder, _opts) do
+  defp decode({:error, :timeout}, _decoder, _nest_all, _max_parse_heap_size, _heap_byte_limit) do
     raise Plug.TimeoutError
   end
 
-  defp decode({:error, _}, _decoder, _opts) do
+  defp decode({:error, _}, _decoder, _nest_all, _max_parse_heap_size, _heap_byte_limit) do
     raise Plug.BadRequestError
   end
 
-  defp decode_body(body, decoder, max_parse_heap_size) do
-    if max_parse_heap_size == :infinity or byte_size(body) <= div(max_parse_heap_size, 16) do
+  defp decode_body(body, decoder, max_parse_heap_size, heap_byte_limit) do
+    if heap_byte_limit == :infinity or byte_size(body) <= heap_byte_limit do
       {:ok, apply_decoder(decoder, body)}
     else
       decode_in_worker(body, decoder, max_parse_heap_size)
@@ -221,5 +257,6 @@ defmodule Plug.Parsers.JSON do
   end
 
   defp apply_decoder(module, body) when is_atom(module), do: module.decode!(body)
+  defp apply_decoder({module, :decode!, []}, body), do: module.decode!(body)
   defp apply_decoder({module, fun, args}, body), do: apply(module, fun, [body | args])
 end

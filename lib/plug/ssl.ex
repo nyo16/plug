@@ -403,7 +403,7 @@ defmodule Plug.SSL do
 
   @impl true
   def call(conn, {hsts, exclude, host, rewrite_on, log_level}) do
-    conn = Plug.RewriteOn.call(conn, rewrite_on)
+    conn = if rewrite_on == [], do: conn, else: Plug.RewriteOn.call(conn, rewrite_on)
 
     cond do
       excluded?(conn, exclude) -> conn
@@ -412,12 +412,18 @@ defmodule Plug.SSL do
     end
   end
 
-  defp excluded?(conn, list) when is_list(list) do
-    Enum.any?(list, fn
-      {:hosts, hosts} -> conn.host in hosts
-      {:paths, paths} -> conn.path_info in paths
-      {:conn, {mod, fun, args}} -> apply(mod, fun, [conn | args])
-    end)
+  defp excluded?(_conn, []), do: false
+
+  defp excluded?(conn, [{:hosts, hosts} | rest]) do
+    conn.host in hosts or excluded?(conn, rest)
+  end
+
+  defp excluded?(conn, [{:paths, paths} | rest]) do
+    conn.path_info in paths or excluded?(conn, rest)
+  end
+
+  defp excluded?(conn, [{:conn, {mod, fun, args}} | rest]) do
+    apply(mod, fun, [conn | args]) or excluded?(conn, rest)
   end
 
   defp excluded?(conn, {mod, fun, args}), do: apply(mod, fun, [conn.host | args])

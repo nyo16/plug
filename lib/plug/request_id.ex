@@ -79,15 +79,15 @@ defmodule Plug.RequestId do
   def call(conn, {header, assign_as, logger_metadata_key, generator}) do
     request_id = get_request_id(conn, header, generator)
 
-    Logger.metadata([{logger_metadata_key, request_id}])
+    :logger.update_process_metadata(%{logger_metadata_key => request_id})
     conn = if assign_as, do: Conn.assign(conn, assign_as, request_id), else: conn
 
     Conn.put_resp_header(conn, header, request_id)
   end
 
-  defp get_request_id(conn, header, generator) do
-    case Conn.get_req_header(conn, header) do
-      [val | _] when byte_size(val) in 20..200 -> val
+  defp get_request_id(%Conn{req_headers: req_headers}, header, generator) do
+    case List.keyfind(req_headers, header, 0) do
+      {^header, val} when byte_size(val) in 20..200 -> val
       _ -> generator.()
     end
   end

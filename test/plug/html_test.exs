@@ -16,6 +16,35 @@ defmodule Plug.HTMLTest do
     assert iodata_escape("html&company") == "html&amp;company"
     assert iodata_escape("\"quoted\"") == "&quot;quoted&quot;"
     assert iodata_escape("html's test") == "html&#39;s test"
+    assert Plug.HTML.html_escape_to_iodata("") == []
+  end
+
+  test "escapes HTML across 7-byte chunk boundaries and non-ASCII bytes" do
+    base = "abcdefghijklmnop"
+
+    for pos <- 0..15 do
+      prefix = binary_part(base, 0, pos)
+      suffix = binary_part(base, pos + 1, 15 - pos)
+
+      for {char, escaped} <- [
+            {"<", "&lt;"},
+            {">", "&gt;"},
+            {"&", "&amp;"},
+            {"\"", "&quot;"},
+            {"'", "&#39;"}
+          ] do
+        input = prefix <> char <> suffix
+        expected = prefix <> escaped <> suffix
+        assert html_escape(input) == expected
+        assert iodata_escape(input) == expected
+      end
+
+      for clean <- ["!", "#", "%", "(", ";", "=", "?", "é", "🚀"] do
+        input = prefix <> clean <> suffix
+        assert html_escape(input) == input
+        assert iodata_escape(input) == input
+      end
+    end
   end
 
   defp iodata_escape(data) do
